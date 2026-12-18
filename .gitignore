@@ -1,0 +1,13 @@
+# Personal settings and temporary writes
+随手开.xml
+随手开.xml.*.tmp
+# Local build output
+*.exe
+app.ico
+*.pdb
+bin/
+obj/
+.vs/
+*.user
+*.suo
+Thumbs.db
