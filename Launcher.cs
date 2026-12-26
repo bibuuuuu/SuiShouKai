@@ -23,7 +23,7 @@ using Box=System.Drawing.Rectangle;
 using Microsoft.Win32;
 [assembly:AssemblyTitle("随手开")]
 [assembly:AssemblyDescription("鼠标跟随式快捷启动器")]
-[assembly:AssemblyVersion("1.5.0.0")]
+[assembly:AssemblyVersion("1.7.1.0")]
 namespace Quick {
 public class Entry {
  public string Name, Target, Picture;
@@ -76,7 +76,7 @@ public class Config {
  }
  public const int DefaultDelay=80,MinDelay=20,MaxDelay=2000;
  public int Delay=DefaultDelay;
- public bool Always, Pinned;
+ public bool Always, Pinned, ShowQuota=true, ShowReadyRing=true, CodexHotKey=true;
  public string Picture;
  public int X,Y;
  public static readonly string FileName=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"随手开.xml");
@@ -99,6 +99,9 @@ public class Config {
   int delay;
   if(int.TryParse((string)root.Attribute("stillMs"),out delay) && delay>=MinDelay && delay<=MaxDelay)c.Delay=delay;
   c.Always=(bool?)root.Attribute("always")??false; c.Pinned=(bool?)root.Attribute("pinned")??false;
+  c.ShowQuota=(bool?)root.Attribute("showQuota")??true;
+  c.ShowReadyRing=(bool?)root.Attribute("showReadyRing")??true;
+  c.CodexHotKey=(bool?)root.Attribute("codexAltQ")??true;
   c.X=(int?)root.Attribute("x")??0; c.Y=(int?)root.Attribute("y")??0;
   c.Picture=(string)root.Element("Picture");
   foreach(var n in root.Elements("Item")){
@@ -112,7 +115,8 @@ public class Config {
   if(Directory.Exists(path)||File.Exists(path)) Items.Add(Entry.From(name,path));
  }
  public void Save(){
-  var root=new XElement("Launcher",new XAttribute("stillMs",Delay),new XAttribute("always",Always),new XAttribute("pinned",Pinned),new XAttribute("x",X),new XAttribute("y",Y),
+  var root=new XElement("Launcher",new XAttribute("showQuota",ShowQuota),new XAttribute("stillMs",Delay),new XAttribute("always",Always),new XAttribute("pinned",Pinned),new XAttribute("x",X),new XAttribute("y",Y),
+   new XAttribute("showReadyRing",ShowReadyRing),new XAttribute("codexAltQ",CodexHotKey),
    Picture==null?null:new XElement("Picture",Picture),
    Items.Select(i=>new XElement("Item",new XAttribute("name",i.Name),new XAttribute("path",i.Target),new XAttribute("folder",i.Folder),i==Recent?new XAttribute("recent",true):null,i.Picture==null?null:new XElement("Picture",i.Picture))));
   string temp=FileName+"."+Guid.NewGuid().ToString("N")+".tmp";
@@ -160,13 +164,23 @@ static class Native {
    return DwmEnableBlurBehindWindow(hwnd,ref data)==0;
   }finally{DeleteObject(r);}
  }
- public static void Shape(IntPtr h,int width,int height,double scale,bool card,bool alpha){
+ [DllImport("gdi32.dll")] static extern int CombineRgn(IntPtr dest,IntPtr first,IntPtr second,int mode);
+ public static void Shape(IntPtr h,int width,int height,double scale,bool card,bool alpha,int orbX,bool showQuota,bool custom){
+  int orb=(int)Math.Round(42*scale);
   int margin=(int)Math.Round((card?7:3)*scale),diameter=(int)Math.Round(30*scale);
   // Keep input clipping outside the antialiased edge, never across it.
   if(alpha){margin=Math.Max(0,margin-2);diameter+=4;}
   // GDI round-rect excludes its final row and column, unlike the ellipse.
   IntPtr r=card ? CreateRoundRectRgn(margin,margin,width-margin+1,height-margin+1,diameter,diameter)
-                : CreateEllipticRgn(margin,margin,width-margin,height-margin);
+                : custom ? CreateRectRgn(orbX+margin,margin,orbX+orb-margin,orb-margin)
+                : CreateEllipticRgn(orbX+margin,margin,orbX+orb-margin,orb-margin);
+  if(!card && showQuota && r!=IntPtr.Zero){
+   int pad=alpha?2:0,side=Math.Max(0,(int)Math.Round(scale)-pad);
+   int d=(int)Math.Round(16*scale)+2*pad;
+   IntPtr bar=CreateRoundRectRgn(side,(int)Math.Round(43*scale)-pad,width-side+1,
+    (int)Math.Round(67*scale)+pad+1,d,d);
+   if(bar!=IntPtr.Zero){CombineRgn(r,r,bar,2);DeleteObject(bar);}
+  }
   // A successful SetWindowRgn transfers region ownership to Windows.
   if(r!=IntPtr.Zero && SetWindowRgn(h,r,true)==0)DeleteObject(r);
  }
@@ -212,10 +226,8 @@ public static class Pictures {
    var decoder=BitmapDecoder.Create(input,BitmapCreateOptions.PreservePixelFormat,BitmapCacheOption.None);
    BitmapFrame frame=decoder.Frames.OrderByDescending(f=>(long)f.PixelWidth*f.PixelHeight).First();
    if((long)frame.PixelWidth*frame.PixelHeight>64000000)throw new InvalidDataException("图片尺寸过大，请先缩小图片。");
-   int side=Math.Min(frame.PixelWidth,frame.PixelHeight);
-   var square=new CroppedBitmap(frame,new Int32Rect((frame.PixelWidth-side)/2,(frame.PixelHeight-side)/2,side,side));
-   double factor=Math.Min(1,128.0/side);
-   var resized=new TransformedBitmap(square,new ScaleTransform(factor,factor));
+   double factor=Math.Min(1,128.0/Math.Max(frame.PixelWidth,frame.PixelHeight));
+   var resized=new TransformedBitmap(frame,new ScaleTransform(factor,factor));
    var encoded=new PngBitmapEncoder();
    encoded.Frames.Add(BitmapFrame.Create(new FormatConvertedBitmap(resized,PixelFormats.Bgra32,null,0)));
    using(var output=new MemoryStream()){encoded.Save(output);return Convert.ToBase64String(output.ToArray());}
@@ -229,6 +241,54 @@ public static class Pictures {
     var b=png.Frames[0]; b.Freeze();return b;
    }
   }catch{return null;}
+ }
+}
+// Keep the per-user startup setting separate from portable launcher data.
+static class LoginShortcut {
+ const string Description="随手开 · 登录时启动 (SuiShouKai)";
+ public enum State { Off, On, Moved, Conflict }
+ static readonly string ProgramPath=Assembly.GetExecutingAssembly().Location;
+ static string LinkPath(string folder){
+  if(String.IsNullOrWhiteSpace(folder)||!Path.IsPathRooted(folder))
+   throw new IOException("无法找到当前用户的启动文件夹。");
+  return Path.Combine(folder,"随手开.lnk");
+ }
+ static State Access(string path,bool write){
+  object shell=null,link=null;
+  try{
+   shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));
+   link=((dynamic)shell).CreateShortcut(path);
+   dynamic shortcut=link;
+   if(write){
+    shortcut.TargetPath=ProgramPath;
+    shortcut.WorkingDirectory=Path.GetDirectoryName(ProgramPath);
+    shortcut.Arguments="";
+    shortcut.Description=Description;
+    shortcut.Save();
+   }
+   if((string)shortcut.Description!=Description||!String.IsNullOrEmpty((string)shortcut.Arguments))return State.Conflict;
+   return String.Equals((string)shortcut.TargetPath,ProgramPath,StringComparison.OrdinalIgnoreCase)?State.On:State.Moved;
+  }finally{
+   if(link!=null)Marshal.ReleaseComObject(link);
+   if(shell!=null)Marshal.ReleaseComObject(shell);
+  }
+ }
+ public static State Read(string folder){
+  string path=LinkPath(folder);
+  if(!File.Exists(path))return State.Off;
+  if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)return State.Conflict;
+  return Access(path,false);
+ }
+ public static void Change(string folder,State previous){
+  if(previous==State.Conflict)throw new IOException("启动文件夹中已有其他同名快捷方式，请先检查「随手开.lnk」。");
+  if(Read(folder)!=previous)throw new IOException("启动项已更改，请重新打开菜单。");
+  bool enable=previous!=State.On;
+  string path=LinkPath(folder);
+  if(enable){
+   Directory.CreateDirectory(folder);
+   Access(path,true);
+  }else File.Delete(path);
+  if(Read(folder)!=(enable?State.On:State.Off))throw new IOException("未能保存启动设置。");
  }
 }
 public class PanelWindow:Window {
@@ -260,14 +320,47 @@ public class PanelWindow:Window {
 
  Box workingArea;
  bool expanded,locked,busy,hidden,hot,ready,exiting;
+ readonly CodexWindow codex=new CodexWindow();
+ readonly DispatcherTimer trayClick=new DispatcherTimer();
+ const int CodexKeyId=2;
+ bool codexHot;
+ void SyncCodexKey(){
+  if(cfg.CodexHotKey&&!codexHot)codexHot=Native.RegisterHotKey(hwnd,CodexKeyId,0x4001,0x51);
+  if(!cfg.CodexHotKey&&codexHot){
+   Native.UnregisterHotKey(hwnd,CodexKeyId);
+   codexHot=false;
+  }
+  tray.Text=(hot?"随手开 · Ctrl + Alt + Q":"随手开 · 点击打开")+
+   (codexHot?"  |  Codex · Alt + Q":cfg.CodexHotKey?"  |  Alt + Q 未注册":"");
+ }
+ void ToggleCodexKey(){
+  cfg.CodexHotKey=!cfg.CodexHotKey;
+  SyncCodexKey();
+  Save();
+  if(cfg.CodexHotKey&&!codexHot)KeyWarning();
+ }
+ void KeyWarning(){
+  tray.ShowBalloonTip(3000,"随手开","Alt + Q 注册失败。请退出独立的 CodexAltQ 或其他占用程序，再右键选择「重试注册 Alt + Q」。",Forms.ToolTipIcon.Warning);
+ }
+ void ShowCodex(bool minimize){
+  if(exiting)return;
+  trayClick.Stop();
+  if(menu!=null)menu.IsOpen=false;
+  try{codex.Toggle(minimize);}
+  catch(Exception ex){tray.ShowBalloonTip(3000,"无法打开 Codex",ex.GetBaseException().Message,Forms.ToolTipIcon.Warning);}
+ }
  ContextMenu menu;
  Pt last,anchor,location,restOrigin;
  Brush restingBorder;
  readonly Brush readyBorder=Ink("#50E6AB");
+ bool customBadge;
+ void UpdateReadyRing(){
+  Btn("Orb").BorderBrush=cfg.ShowReadyRing&&locked&&!expanded?readyBorder:restingBorder;
+ }
  void LockForClick(bool state){
   if(locked==state)return;
   locked=state;
-  Btn("Orb").BorderBrush=state&&!expanded?readyBorder:restingBorder;
+  UpdateReadyRing();
  }
  void ResetRest(Pt point,long now){
   restOrigin=last=anchor=point; lastMove=now;away=-1;
@@ -275,11 +368,98 @@ public class PanelWindow:Window {
  }
  long lastMove,away=-1;
  double scale=1;
- int w,h;
+ int w,h,orbX;
+ readonly DispatcherTimer quotaTimer=new DispatcherTimer();
+ Quota quota;
+ bool readingQuota,quotaFailed;
+ long nextRead;
+ static long UnixNow(){return DateTimeOffset.UtcNow.ToUnixTimeSeconds();}
+ double MeasureQuotaWidth(){
+  var bar=Find<Border>("QuotaBar");
+  // Measure the natural text and the XAML margins without the old window constraint.
+  bar.Measure(new Size(workingArea.Width/scale,Double.PositiveInfinity));
+  return Math.Max(42,bar.DesiredSize.Width);
+ }
+ void SetQuotaText(string label){
+  var text=Find<TextBlock>("QuotaText");
+  if(text.Text==label)return;
+  text.Text=label;
+  if(!ready||expanded||!cfg.ShowQuota)return;
+  double width=MeasureQuotaWidth();
+  int pixels=(int)Math.Ceiling(width*scale);
+  if(w==pixels)return;
+  // Keep the icon anchored even during a click or while the caption grows leftwards.
+  int iconLeft=location.X+orbX;
+  bool right=orbX>0||iconLeft+pixels>workingArea.Right;
+  w=pixels;Width=width;
+  AlignOrb(right);
+  UpdateLayout();
+  MoveTo(Fit(new Pt(iconLeft-orbX,location.Y),workingArea,w,h));
+  ApplyShape();
+ }
+ void UpdateQuota(){
+  if(exiting||hidden||expanded||!cfg.ShowQuota)return;
+  long now=UnixNow();
+  string value=quota==null?null:quota.Display(now);
+  string label=value??(quotaFailed?"Codex 剩余  暂不可用":"Codex 剩余  读取中…");
+  SetQuotaText(label);
+  if(readingQuota||now<nextRead)return;
+  readingQuota=true;
+  ThreadPool.QueueUserWorkItem(_=>{
+   Quota result=null;
+   try{result=Quota.Read();}catch(Exception){/* Codex may be offline, missing or signed out. */}
+   Dispatcher.BeginInvoke(new Action(()=>{
+    if(exiting)return;
+    readingQuota=false;
+    quota=result;
+    long received=UnixNow();
+    quotaFailed=quota==null||quota.Display(received)==null;
+    nextRead=received+120;
+    if(quota!=null){
+     foreach(var window in new[]{quota.primary,quota.secondary}){
+      if(window==null||!window.resetsAt.HasValue)continue;
+      long reset=window.resetsAt.Value;
+      if(reset>received)nextRead=Math.Min(nextRead,reset);
+      // The service can briefly return the previous window at the reset boundary.
+      else if(reset>received-60)nextRead=Math.Min(nextRead,received+10);
+     }
+    }
+    UpdateQuota();
+   }));
+  });
+ }
+ void RefreshQuota(){
+  if(readingQuota)return;
+  nextRead=0;quotaFailed=false;UpdateQuota();
+ }
+ void ToggleQuota(){
+  cfg.ShowQuota=!cfg.ShowQuota;Save();
+  if(!expanded)Layout(true);
+ }
+ Box TargetBounds(){
+  if(expanded)return new Box(location.X,location.Y,w,h);
+  int size=(int)Math.Round(42*scale);
+  return new Box(location.X+orbX,location.Y,size,size);
+ }
+ void ApplyShape(){Native.Shape(hwnd,w,h,scale,expanded,alpha,orbX,cfg.ShowQuota,customBadge);}
+ bool AlignOrb(bool right){
+  int x=right?w-(int)Math.Round(42*scale):0;
+  if(orbX==x)return false;
+  orbX=x;
+  Btn("Orb").HorizontalAlignment=right?HorizontalAlignment.Right:HorizontalAlignment.Left;
+  return true;
+ }
+ Pt Placement(Pt p,Box area,bool layout){
+  int offset=(int)(27*scale);
+  // Mirror the icon only when the caption would extend off the right edge.
+  bool right=!expanded&&cfg.ShowQuota&&p.X+offset+w>area.Right;
+  if(AlignOrb(right)&&!layout)ApplyShape();
+  return Beside(p,area,w,h,offset);
+ }
  T Find<T>(string name) where T:FrameworkElement{return (T)root.FindName(name);}
  Button Btn(string n){return Find<Button>(n);}
  static SolidColorBrush Ink(string hex){return new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));}
-
+ 
  public PanelWindow(Config c){
   cfg=c; ShowActivated=false; Title="随手开"; WindowStyle=WindowStyle.None;
   // WPF per-pixel layered HWNDs reject capture exclusion on Windows 10.
@@ -294,7 +474,14 @@ public class PanelWindow:Window {
   defaultBadge=badge;
   tray=new Forms.NotifyIcon{Icon=appIcon,Text="随手开",Visible=true};
   ApplyBadge();
-  tray.MouseClick+=(s,e)=>{if(e.Button==Forms.MouseButtons.Left)Summon();else if(e.Button==Forms.MouseButtons.Right)Options(true);};
+  trayClick.Interval=TimeSpan.FromMilliseconds(Forms.SystemInformation.DoubleClickTime);
+  trayClick.Tick+=(s,e)=>{trayClick.Stop();Summon();};
+  tray.MouseClick+=(s,e)=>{
+   trayClick.Stop();
+   if(e.Button==Forms.MouseButtons.Left)trayClick.Start();
+   else if(e.Button==Forms.MouseButtons.Right)Options(true);
+  };
+  tray.MouseDoubleClick+=(s,e)=>{if(e.Button==Forms.MouseButtons.Left)ShowCodex(false);};
   Btn("Orb").Click+=(s,e)=>Expand(true);
   Btn("Add").Click+=(s,e)=>Edit(null);
   Btn("Pin").Click+=(s,e)=>SetPin(!cfg.Pinned);
@@ -321,8 +508,9 @@ public class PanelWindow:Window {
    var source=HwndSource.FromHwnd(hwnd);scale=source.CompositionTarget.TransformToDevice.M11;
    source.AddHook(Messages);
    hot=Native.RegisterHotKey(hwnd,1,0x4003,0x51);
-   tray.Text=hot?"随手开  ·  Ctrl + Alt + Q":"随手开  ·  点击打开";
+   SyncCodexKey();
    last=anchor=Forms.Cursor.Position;
+   quotaTimer.Interval=TimeSpan.FromSeconds(1);quotaTimer.Tick+=(sender,args)=>UpdateQuota();
    BuildRows(); ready=true;
    if(cfg.Pinned){location=new Pt(cfg.X,cfg.Y);Expand(false);}else if(cfg.Always||!File.Exists(Config.FileName))Expand(true);else Collapse();
    raw=Native.WatchMouse(hwnd);
@@ -335,7 +523,13 @@ public class PanelWindow:Window {
    if(!ready||exiting)return;
    if(IsVisible)PrepareOverlay();else Native.ClearExclusion(hwnd);
   };
-  Closed+=(s,e)=>{exiting=true; tick.Stop();if(raw)Native.WatchMouse(IntPtr.Zero);if(hot)Native.UnregisterHotKey(hwnd,1);tray.Visible=false;tray.Dispose();if(trayCustom!=null)trayCustom.Dispose();appIcon.Dispose();};
+  Closed+=(s,e)=>{
+   exiting=true;quotaTimer.Stop();tick.Stop();trayClick.Stop();codex.Cancel();
+   if(raw)Native.WatchMouse(IntPtr.Zero);
+   if(hot)Native.UnregisterHotKey(hwnd,1);
+   if(codexHot)Native.UnregisterHotKey(hwnd,CodexKeyId);
+   tray.Visible=false;tray.Dispose();if(trayCustom!=null)trayCustom.Dispose();appIcon.Dispose();
+  };
  }
  IntPtr Messages(IntPtr handle,int msg,IntPtr wp,IntPtr lp,ref bool handled){
   if(msg==0x18 && wp!=IntPtr.Zero && ready){
@@ -346,6 +540,10 @@ public class PanelWindow:Window {
   // WM_INPUT wakes us on motion. Always leave it unhandled for DefWindowProc.
   if(msg==0xFF && ready)OnTick(this,EventArgs.Empty);
   if(msg==0x312 && wp.ToInt32()==1){handled=true;Dispatcher.BeginInvoke((Action)Summon);}
+  if(msg==0x312 && wp.ToInt32()==CodexKeyId && codexHot){
+   handled=true;
+   Dispatcher.BeginInvoke((Action)(()=>{if(codexHot)ShowCodex(true);}));
+  }
   if(msg==0x7E || msg==0x1A || msg==0x31E)Dispatcher.BeginInvoke((Action)(()=>{if(ready&&!exiting){ConfigureSurface();PrepareOverlay();Layout(false);}}));
   return IntPtr.Zero;
  }
@@ -372,12 +570,16 @@ public class PanelWindow:Window {
   double available=Math.Max(90,Math.Min(360,area.Height/scale-142));
   Find<ScrollViewer>("Scroll").MaxHeight=available-(cfg.Recent==null?0:43);
   double rows=cfg.Items.Count==0?57:43*cfg.Items.Count;
-  Size desired=expanded?new Size(304,125+Math.Min(rows,available)):new Size(42,42); Width=desired.Width;Height=desired.Height;
+  bool show=!expanded&&cfg.ShowQuota;
+  Find<Border>("QuotaBar").Visibility=show?Visibility.Visible:Visibility.Collapsed;
+  Size desired=expanded?new Size(304,125+Math.Min(rows,available)):show?new Size(MeasureQuotaWidth(),69):new Size(42,42); Width=desired.Width;Height=desired.Height;
   w=(int)Math.Ceiling(desired.Width*scale);h=(int)Math.Ceiling(desired.Height*scale);
   Background=alpha?Brushes.Transparent:(expanded?Brushes.White:Ink("#143E48"));
+  Pt dest=atMouse||!expanded?Placement(p,area,true):Fit(location,area,w,h);
   UpdateLayout();
-  MoveTo(atMouse?Beside(p,area,w,h,(int)(27*scale)):Fit(location,area,w,h));
-  Native.Shape(hwnd,w,h,scale,expanded,alpha);
+  MoveTo(dest);
+  ApplyShape();
+  if(show){UpdateQuota();quotaTimer.Start();}else quotaTimer.Stop();
   ResetRest(p,clock.ElapsedMilliseconds);
  }
  void Expand(bool atMouse){
@@ -394,6 +596,7 @@ public class PanelWindow:Window {
  }
  public void Summon(){
   if(busy||exiting)return;
+  trayClick.Stop();codex.Cancel();
   if(menu!=null)menu.IsOpen=false;
   if(hidden){hidden=false;Show();}
   Expand(!cfg.Pinned); Activate();
@@ -424,7 +627,7 @@ public class PanelWindow:Window {
   if(pressed && !wasPressed){
    pressPoint=p;dragMoved=false;
    // Raw input may arrive before PreviewMouseDown.
-   if(locked && new Box(location.X,location.Y,w,h).Contains(p))localPress=true;
+   if(locked && TargetBounds().Contains(p))localPress=true;
    if(!localPress){LockForClick(false);lastMove=now;}
   }
   wasPressed=pressed;
@@ -441,7 +644,7 @@ public class PanelWindow:Window {
  }
  void Track(Pt p,long now){
   bool changed=p!=last;
-  Box bounds=new Box(location.X,location.Y,w,h);
+  Box bounds=TargetBounds();
   bounds.Inflate((int)(7*scale),(int)(7*scale));
   if(expanded&&!cfg.Always){
    last=p;
@@ -481,7 +684,7 @@ public class PanelWindow:Window {
  }
  void Follow(Pt p){
   if(!workingArea.Contains(p))workingArea=Forms.Screen.FromPoint(p).WorkingArea;
-  Pt dest=Beside(p,workingArea,w,h,(int)(27*scale));
+  Pt dest=Placement(p,workingArea,false);
   if(dest!=location){
    // Only translate the existing surface, preserving size, activation and z order.
    if(Native.SetWindowPos(hwnd,IntPtr.Zero,dest.X,dest.Y,0,0,0x0215))location=dest;
@@ -501,15 +704,21 @@ public class PanelWindow:Window {
   Icon=badge.Source=logo.Source=image??defaultBadge;
   Btn("Orb").Background=image==null?Ink("#143E48"):Brushes.Transparent;
   restingBorder=image==null?Ink("#9BFFFFFF"):Brushes.Transparent;
-  Btn("Orb").BorderBrush=locked&&!expanded?readyBorder:restingBorder;
-  badge.Clip=image==null?null:new EllipseGeometry(new Point(16,16),16,16);
-  logo.Clip=image==null?null:new EllipseGeometry(new Point(13,13),13,13);
+  customBadge=image!=null;
+  UpdateReadyRing();
+  if(ready&&!expanded)ApplyShape();
   var previous=trayCustom;trayCustom=null;
   if(image!=null){
    try{
     using(var ms=new MemoryStream(Convert.FromBase64String(cfg.Picture)))
     using(var bmp=new Drawing.Bitmap(ms))
-    using(var small=new Drawing.Bitmap(bmp,32,32)){
+    using(var small=new Drawing.Bitmap(32,32)){
+     double fit=32.0/Math.Max(bmp.Width,bmp.Height);
+     int width=Math.Max(1,(int)Math.Round(bmp.Width*fit)),height=Math.Max(1,(int)Math.Round(bmp.Height*fit));
+     using(var g=Drawing.Graphics.FromImage(small)){
+      g.InterpolationMode=Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+      g.DrawImage(bmp,(32-width)/2,(32-height)/2,width,height);
+     }
      IntPtr handle=small.GetHicon();
      try{trayCustom=(Drawing.Icon)Drawing.Icon.FromHandle(handle).Clone();}
      finally{Native.DestroyIcon(handle);}
@@ -529,7 +738,7 @@ public class PanelWindow:Window {
   if(hidden)Summon();
   busy=true;
   try{
-   var file=new OpenFileDialog{Title="选择图标（居中裁成正方形）",Filter="图片和图标|*.png;*.jpg;*.jpeg;*.ico;*.bmp;*.gif|所有文件|*.*"};
+   var file=new OpenFileDialog{Title="选择图标（等比缩放，保留完整图片）",Filter="图片和图标|*.png;*.jpg;*.jpeg;*.ico;*.bmp;*.gif|所有文件|*.*"};
    if(file.ShowDialog(this)==true)ChangePicture(item,Pictures.Import(file.FileName));
   }catch(Exception ex){Warn("无法读取图片，请试试 PNG、JPG 或 ICO 文件。\n"+ex.Message);}
   finally{busy=false;away=-1;if(!cfg.Pinned)Layout(true);}
@@ -543,7 +752,7 @@ public class PanelWindow:Window {
    Entry ent=item;
    var row=new Grid{Height=43};
    var title=new DockPanel();
-   var icon=new Image{Width=24,Height=24,Margin=new Thickness(0,0,11,0)};
+   var icon=new Image{Width=24,Height=24,Stretch=Stretch.Uniform,Margin=new Thickness(0,0,11,0)};
    RenderOptions.SetBitmapScalingMode(icon,BitmapScalingMode.HighQuality);
    title.Children.Add(icon);
    if(ent==cfg.Recent){
@@ -630,6 +839,24 @@ public class PanelWindow:Window {
   Refresh();
   var row=(FrameworkElement)Find<StackPanel>("Rows").Children[to];row.UpdateLayout();row.BringIntoView();
  }
+ string startupFolder=Environment.GetFolderPath(Environment.SpecialFolder.Startup,Environment.SpecialFolderOption.DoNotVerify);
+ MenuItem StartupOption(){
+  try{
+   var state=LoginShortcut.Read(startupFolder);
+   string title=state==LoginShortcut.State.Moved?"开机启动（改用当前位置）":"开机启动";
+   var item=Option(title,()=>{
+    try{LoginShortcut.Change(startupFolder,state);}
+    catch(Exception ex){Warn("无法更改开机启动设置。\n"+ex.GetBaseException().Message);}
+   });
+   item.IsCheckable=true;
+   item.IsChecked=state==LoginShortcut.State.On;
+   item.ToolTip="登录当前 Windows 账户时自动运行随手开";
+   return item;
+  }catch(Exception ex){
+   string detail=ex.GetBaseException().Message;
+   return Option("开机启动（读取失败）",()=>Warn(detail));
+  }
+ }
  void Options(bool fromTray){
   var list=new List<Control>();
   if(fromTray)list.Add(Option("显示列表"+(hot?"    Ctrl + Alt + Q":""),Summon));
@@ -639,15 +866,28 @@ public class PanelWindow:Window {
   list.Add(Option((!cfg.Pinned&&cfg.Always?"✓  ":"　 ")+"列表跟随",()=>{cfg.Pinned=false;cfg.Always=true;Save();Summon();}));
   list.Add(Option((cfg.Pinned?"✓  ":"　 ")+"固定列表",()=>{if(hidden||!expanded)Summon();SetPin(true);}));
   list.Add(new Separator());
-  list.Add(Option("静止时间    "+cfg.Delay+" 毫秒…",EditDelay));
+  list.Add(Option("静止时间与提示圈    "+cfg.Delay+" 毫秒…",EditDelay));
   list.Add(Option("更换悬浮球图标…",()=>PickPicture(null)));
   if(cfg.Picture!=null)list.Add(Option("恢复默认图标",()=>ChangePicture(null,null)));
   list.Add(new Separator());
+  list.Add(Option("显示 Codex 主窗口",()=>Dispatcher.BeginInvoke((Action)(()=>ShowCodex(false)))));
+  var altQ=Option("Alt + Q 切换 Codex 主窗口",ToggleCodexKey);
+  altQ.IsCheckable=true;altQ.IsChecked=cfg.CodexHotKey;
+  altQ.ToolTip="在前台时最小化，在后台时唤起，未运行时启动";
+  list.Add(altQ);
+  if(cfg.CodexHotKey&&!codexHot)
+   list.Add(Option("重试注册 Alt + Q（当前不可用）",()=>{SyncCodexKey();if(!codexHot)KeyWarning();}));
+  list.Add(Option((cfg.ShowQuota?"✓  ":"　 ")+"显示 Codex 剩余额度",ToggleQuota));
+  if(cfg.ShowQuota&&!expanded&&!hidden)list.Add(Option(readingQuota?"正在读取 Codex 额度…":"刷新 Codex 额度",RefreshQuota,!readingQuota));
+  list.Add(new Separator());
+  list.Add(StartupOption());
   if(!hidden)list.Add(Option("隐藏到托盘",HideWindow));
   if(!captureExcluded)list.Add(Option("截图排除不可用 · 可先隐藏到托盘",()=>{},false));
   list.Add(Option("使用帮助",()=>{if(hidden)Summon();Warn(
-   "鼠标停一下，移向悬浮球，点击展开。\n直接拖入文件夹、程序或快捷方式也可以添加。\n\n最近成功打开的入口会固定在列表首行。\n点名称打开，点右侧的 ⋯ 编辑、排序或移除。\n右键悬浮球可调静止时间或换图标。\n绿边出现时，移向悬浮球即可点击。\n拖动标题固定列表，点图钉恢复跟随。\n点 − 切换回悬浮球。\n\n"+
-   (hot?"按 Ctrl + Alt + Q 在鼠标旁展开列表。":"Ctrl + Alt + Q 当前不可用，可点击托盘图标。")+"\n右键悬浮球或托盘图标可以退出。\n若截图工具仍拍到悬浮窗，可先隐藏到托盘。");}));
+   "鼠标停一下，移向悬浮球，点击展开。\n直接拖入文件夹、程序或快捷方式也可以添加。\n\n最近成功打开的入口会固定在列表首行。\n点名称打开，点右侧的 ⋯ 编辑、排序或移除。\n右键选择「静止时间与提示圈」可调整等待时间或关闭绿色提示圈。\n拖动标题固定列表，点图钉恢复跟随。\n点 − 切换回悬浮球。\n\n"+
+   (hot?"按 Ctrl + Alt + Q 在鼠标旁展开列表。":"Ctrl + Alt + Q 当前不可用，可点击托盘图标。")+"\n"+
+   (codexHot?"按 Alt + Q 唤起或最小化 Codex。":cfg.CodexHotKey?"Alt + Q 注册失败，请释放快捷键后在菜单中重试。":"Alt + Q 已关闭。")+
+   "\n双击托盘图标也能显示 Codex 主窗口。\n右键悬浮球或托盘图标可以退出。\n若截图工具仍拍到悬浮窗，可先隐藏到托盘。");}));
   list.Add(Option("退出随手开",Close)); Popup(list.ToArray());
  }
  static TextBox Field(string text){
@@ -660,7 +900,7 @@ public class PanelWindow:Window {
   if(busy)return;
   busy=true;
   try{
-   var dialog=new Window{Title="静止时间",ShowInTaskbar=false,Topmost=true,
+   var dialog=new Window{Title="静止时间与提示圈",ShowInTaskbar=false,Topmost=true,
     WindowStartupLocation=hidden?WindowStartupLocation.CenterScreen:WindowStartupLocation.CenterOwner,
     ResizeMode=ResizeMode.NoResize,Width=414,SizeToContent=SizeToContent.Height,
     FontFamily=FontFamily,FontSize=13,Background=Brushes.White,Foreground=Ink("#193240")};
@@ -695,7 +935,10 @@ public class PanelWindow:Window {
     quick.Children.Add(option);
    }
    content.Children.Add(quick);
-   var help=new TextBlock{TextWrapping=TextWrapping.Wrap,LineHeight=21,Margin=new Thickness(0,13,0,16)};
+   var ring=new CheckBox{Content="可点击时显示绿色提示圈",IsChecked=cfg.ShowReadyRing,
+     VerticalContentAlignment=VerticalAlignment.Center,Margin=new Thickness(0,17,0,0)};
+   content.Children.Add(ring);
+   var help=new TextBlock{TextWrapping=TextWrapping.Wrap,LineHeight=21,Margin=new Thickness(0,8,0,16)};
    content.Children.Add(help);
    var bottom=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right,Margin=new Thickness(0,0,-8,0)};
    var cancel=Tool("取消");var ok=Tool("保存",true);
@@ -707,7 +950,7 @@ public class PanelWindow:Window {
     bool valid=int.TryParse(field.Text,out n)&&n>=Config.MinDelay&&n<=Config.MaxDelay;
     ok.IsEnabled=valid;
     help.Foreground=Ink(valid?"#486470":"#B33E2F");
-    help.Text=valid?"时间越短，越快停住。悬浮球亮起绿边时，移过去即可点击。此设置也适用于列表跟随。":"请输入 20 到 2000 之间的整数。";
+    help.Text=valid?"静止时间也适用于列表跟随。关闭提示圈后，鼠标停稳再移向悬浮球，照常可以点击。":"请输入 20 到 2000 之间的整数。";
     if(valid){selected=n;syncing=true;slider.Value=n;syncing=false;}
    };
    field.TextChanged+=(s,e)=>validate();
@@ -715,7 +958,7 @@ public class PanelWindow:Window {
    validate();
    ok.Click+=(s,e)=>{if(ok.IsEnabled)dialog.DialogResult=true;};
    dialog.ContentRendered+=(s,e)=>{field.Focus();field.SelectAll();};
-   if(dialog.ShowDialog()==true){cfg.Delay=selected;Save();}
+   if(dialog.ShowDialog()==true){cfg.Delay=selected;cfg.ShowReadyRing=ring.IsChecked==true;UpdateReadyRing();Save();}
   }finally{busy=false;away=-1;if(!cfg.Pinned&&!hidden)Layout(true);}
  }
  void Edit(Entry old){
@@ -783,3 +1026,4 @@ static class Program {
  }
 }
 }
+

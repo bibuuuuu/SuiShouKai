@@ -30,5 +30,5 @@ foreach ($s in $sizes) {
 foreach($block in $blocks){$ico.Write([byte[]]$block)}
 $ico.Close()
 $fx="$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319"
-& "$fx\csc.exe" /nologo /target:winexe /optimize+ /platform:anycpu /win32icon:app.ico /win32manifest:app.manifest /resource:panel.xaml,panel /out:随手开.exe /r:"$fx\WPF\WindowsBase.dll" /r:"$fx\WPF\PresentationCore.dll" /r:"$fx\WPF\PresentationFramework.dll" /r:System.Xaml.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Xml.Linq.dll Launcher.cs
+& "$fx\csc.exe" /nologo /target:winexe /optimize+ /platform:anycpu /win32icon:app.ico /win32manifest:app.manifest /resource:panel.xaml,panel /out:随手开.exe /r:"$fx\WPF\WindowsBase.dll" /r:"$fx\WPF\PresentationCore.dll" /r:"$fx\WPF\PresentationFramework.dll" /r:System.Xaml.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Xml.Linq.dll /r:System.Web.Extensions.dll Launcher.cs Quota.cs CodexWindow.cs
 if($LASTEXITCODE){throw 'Compilation failed'}

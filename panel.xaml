@@ -24,25 +24,30 @@
    </Setter>
   </Style>
  </Grid.Resources>
- <Button Name="Orb" Width="36" Height="36" Margin="3" Padding="0" HorizontalContentAlignment="Center" Opacity="0.91" AutomationProperties.Name="展开随手开">
+ <Button Name="Orb" VerticalAlignment="Top" HorizontalAlignment="Left" Width="36" Height="36" Margin="3" Padding="0" HorizontalContentAlignment="Center" Opacity="0.91" AutomationProperties.Name="展开随手开">
   <Button.Template>
    <ControlTemplate TargetType="Button">
     <Border CornerRadius="18" BorderThickness="1" BorderBrush="{TemplateBinding BorderBrush}" Background="{TemplateBinding Background}">
-     <ContentPresenter Margin="1"/>
+     <Grid Background="Transparent"><ContentPresenter Margin="1"/></Grid>
     </Border>
     <ControlTemplate.Triggers>
      <Trigger Property="IsMouseOver" Value="True"><Setter Property="Opacity" Value="1"/></Trigger>
     </ControlTemplate.Triggers>
    </ControlTemplate>
   </Button.Template>
-  <Image Name="Badge" RenderOptions.BitmapScalingMode="HighQuality" Width="32" Height="32"/>
+  <Image Name="Badge" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality" Width="32" Height="32"/>
  </Button>
+ <Border Name="QuotaBar" Visibility="Collapsed" Margin="1,43,1,2" Height="24" VerticalAlignment="Top" CornerRadius="8" Background="#F2143640" IsHitTestVisible="False">
+  <Viewbox HorizontalAlignment="Left" VerticalAlignment="Center" Margin="5,0,5,0" Stretch="Uniform" StretchDirection="DownOnly">
+   <TextBlock Name="QuotaText" HorizontalAlignment="Left" TextAlignment="Left" Foreground="#EBFFFA" FontSize="12" FontWeight="Medium" Typography.NumeralAlignment="Tabular" Text="Codex 剩余  读取中…"/>
+  </Viewbox>
+ </Border>
  <Border Name="Card" Visibility="Collapsed" Margin="7" CornerRadius="15" Background="#FFFFFF" BorderThickness="1" BorderBrush="#CDDADF" Width="290" Padding="9,8,9,9">
 
   <StackPanel>
    <Grid Height="36" Margin="3,0,0,5">
     <StackPanel Name="Heading" Orientation="Horizontal" Background="Transparent" Margin="0,0,95,0" ToolTip="拖动标题即可固定位置">
-     <Image Name="Logo" RenderOptions.BitmapScalingMode="HighQuality" Width="26" Height="26"/>
+     <Image Name="Logo" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality" Width="26" Height="26"/>
      <TextBlock Margin="8,0,0,0" Text="随手开" VerticalAlignment="Center" FontSize="15" FontWeight="Bold" Foreground="#153C45"/>
     </StackPanel>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
